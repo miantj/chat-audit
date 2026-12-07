@@ -62,6 +62,58 @@ function shanghaiYmd(offsetDays = 0) {
   return d.toLocaleDateString('en-CA', { timeZone: 'Asia/Shanghai' });
 }
 
+/** UTC ISO → Asia/Shanghai `YYYY-MM-DD HH:mm:ss`；无效则原样返回。 */
+export function formatShanghai(iso) {
+  if (!iso) return null;
+  const t = Date.parse(iso);
+  if (!Number.isFinite(t)) return String(iso);
+  return new Date(t).toLocaleString('sv-SE', { timeZone: 'Asia/Shanghai' });
+}
+
+export function statusText(status) {
+  return (
+    {
+      idle: '空闲',
+      running: '进行中',
+      success: '成功',
+      fail: '失败'
+    }[status] || String(status || '')
+  );
+}
+
+export function cooldownRemainingSec(lastStartAt, cooldownMs = COOLDOWN_MS, now = Date.now()) {
+  const lastStartMs = lastStartAt ? Date.parse(lastStartAt) : 0;
+  if (!lastStartMs || !Number.isFinite(lastStartMs)) return 0;
+  const remain = cooldownMs - (now - lastStartMs);
+  return remain > 0 ? Math.ceil(remain / 1000) : 0;
+}
+
+/**
+ * 浏览器可读的扁平响应：先看 message，再看 currentDay / statusText。
+ * @param {typeof state} job
+ * @param {{ accepted: boolean, message: string, reason?: string, requestedDay?: string|null, now?: number }} opts
+ */
+export function buildRerunBody(job, opts) {
+  const waitSec = cooldownRemainingSec(job?.lastStartAt, COOLDOWN_MS, opts.now ?? Date.now());
+  return {
+    accepted: !!opts.accepted,
+    message: opts.message,
+    reason: opts.reason || (opts.accepted ? 'started' : 'rejected'),
+    requestedDay: opts.requestedDay ?? null,
+    currentDay: job?.day ?? null,
+    status: job?.status || 'idle',
+    statusText: statusText(job?.status),
+    forceDownload: !!job?.forceDownload,
+    startedAt: formatShanghai(job?.startedAt),
+    finishedAt: formatShanghai(job?.finishedAt),
+    rows: job?.rows ?? null,
+    feishuUrl: job?.url ?? null,
+    error: job?.error ?? null,
+    waitSec,
+    log: job?.log ?? null
+  };
+}
+
 function loadState() {
   try {
     if (fs.existsSync(STATE_PATH)) {
@@ -97,33 +149,8 @@ function saveState() {
   fs.writeFileSync(STATE_PATH, JSON.stringify(state, null, 2), 'utf8');
 }
 
-function publicState(extra = {}) {
-  const lastStartMs = state.lastStartAt ? Date.parse(state.lastStartAt) : 0;
-  const since = lastStartMs ? Date.now() - lastStartMs : null;
-  const cooldownRemainingMs =
-    lastStartMs && since < COOLDOWN_MS ? Math.max(0, COOLDOWN_MS - since) : 0;
-  return {
-    ok: true,
-    service: 'qiyu-rerun',
-    cooldownMs: COOLDOWN_MS,
-    cooldownRemainingMs,
-    cooldownRemainingSec: Math.ceil(cooldownRemainingMs / 1000),
-    job: {
-      status: state.status,
-      day: state.day,
-      forceDownload: !!state.forceDownload,
-      startedAt: state.startedAt,
-      finishedAt: state.finishedAt,
-      lastStartAt: state.lastStartAt,
-      error: state.error,
-      rows: state.rows,
-      url: state.url,
-      log: state.log,
-      pid: state.pid,
-      message: state.message
-    },
-    ...extra
-  };
+function publicState(opts) {
+  return buildRerunBody(state, opts);
 }
 
 function sendJson(res, code, body) {
@@ -164,30 +191,34 @@ function parseLogSummary(logPath) {
 
 function startJob({ day, forceDownload, dryRun = false }) {
   if (child || state.status === 'running') {
-    // 有任务在跑时不另起任务，直接把当前 status 一并返回
+    // 有任务在跑时不另起任务；message 写清「你要的日」vs「正在跑的日」
+    const same = state.day === day;
     return {
       accepted: false,
       reason: 'busy',
       httpStatus: 409,
       body: publicState({
         accepted: false,
-        busy: true,
         reason: 'busy',
-        message: '已有补跑任务进行中，以下为当前 status'
+        requestedDay: day,
+        message: same
+          ? `未重复启动：${day} 正在补跑（${statusText('running')}），请稍后再看结果。`
+          : `未启动 ${day}：当前正在补跑 ${state.day || '未知日'}（${statusText('running')}），等它结束后再试。`
       })
     };
   }
 
-  const lastStartMs = state.lastStartAt ? Date.parse(state.lastStartAt) : 0;
-  if (lastStartMs && Date.now() - lastStartMs < COOLDOWN_MS) {
-    const remain = Math.ceil((COOLDOWN_MS - (Date.now() - lastStartMs)) / 1000);
+  const remain = cooldownRemainingSec(state.lastStartAt);
+  if (remain > 0) {
     return {
       accepted: false,
       reason: 'rate_limited',
       httpStatus: 429,
       body: publicState({
         accepted: false,
-        message: `5 分钟内只能启动一次，还需等待约 ${remain} 秒`
+        reason: 'rate_limited',
+        requestedDay: day,
+        message: `未启动 ${day}：5 分钟内只能启动一次，还需等约 ${remain} 秒。上次任务：${state.day || '无'}（${statusText(state.status)}）。`
       })
     };
   }
@@ -262,7 +293,9 @@ function startJob({ day, forceDownload, dryRun = false }) {
     httpStatus: 202,
     body: publicState({
       accepted: true,
-      message: `已启动补跑 day=${day}`
+      reason: 'started',
+      requestedDay: day,
+      message: `已启动补跑 ${day}（后台进行中${forceDownload ? '，强制重导七鱼' : ''}）。`
     })
   };
 }
@@ -318,12 +351,14 @@ const server = http.createServer((req, res) => {
   }
 });
 
-server.listen(PORT, HOST, () => {
-  console.error(
-    `qiyu rerun server listening http://${HOST}:${PORT}  (cooldown=${COOLDOWN_MS}ms)`
-  );
-  console.error(`  GET http://127.0.0.1:${PORT}/qiyu/rerun  (默认当天 ${shanghaiYmd(0)})`);
-  console.error(`  GET http://192.168.4.213:${PORT}/qiyu/rerun  (LAN，默认当天)`);
-  console.error(`  GET http://127.0.0.1:${PORT}/qiyu/rerun?day=YYYY-MM-DD`);
-  console.error(`  GET http://127.0.0.1:${PORT}/health`);
-});
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  server.listen(PORT, HOST, () => {
+    console.error(
+      `qiyu rerun server listening http://${HOST}:${PORT}  (cooldown=${COOLDOWN_MS}ms)`
+    );
+    console.error(`  GET http://127.0.0.1:${PORT}/qiyu/rerun  (默认当天 ${shanghaiYmd(0)})`);
+    console.error(`  GET http://192.168.4.213:${PORT}/qiyu/rerun  (LAN，默认当天)`);
+    console.error(`  GET http://127.0.0.1:${PORT}/qiyu/rerun?day=YYYY-MM-DD`);
+    console.error(`  GET http://127.0.0.1:${PORT}/health`);
+  });
+}

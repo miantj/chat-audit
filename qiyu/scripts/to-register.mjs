@@ -6,6 +6,7 @@
  * 是否疑似c端：按用户 ID 批量查询 OS 的 looklike_c_user.label；无 ID/查无用户留空
  * AI 仅输出 C端/无法判定，再与疑似标签合成三列勾选：
  *   没有疑似c端标签但是是c端 / 有疑似c端标签确认是c端 / 无法判断
+ * AI 每批最多 300 条会话；超过则顺序分批请求后合并。
  * AI HTTP/完整性失败时按 QIYU_REGISTER_MAX_RETRY（默认额外 2 次，共 3 次）重试；
  * 用尽后降级：全部会话 type=无法判定，仍写 CSV（不阻断飞书）。
  *
@@ -40,6 +41,8 @@ export const REGISTER_HEADERS = [
 ];
 
 const CUSTOMER_TYPES = ['C端', '无法判定'];
+/** 单次模型请求最多会话数；超过则顺序分批后合并。 */
+export const AI_BATCH_SIZE = 300;
 const CUSTOMER_PROMPT = `你只做一件事：根据每条会话聊天内容，判断能否确认访客本次为 C端（用于后续三列勾选：无标签但是是C端 / 有标签确认是C端 / 无法判断）。不要做咨询分类，不要输出其它业务类别。
 C端：个人自用，买来自己穿或送人，不以售卖盈利为目的，没有经营卖货需求。
 无法判定：不能确认本次为个人自用，包括明确拿货用于售卖、经营的会话；这类会话也统一归入无法判定，不另设类别。
@@ -54,21 +57,10 @@ C端：个人自用，买来自己穿或送人，不以售卖盈利为目的，�
 仅输出JSON对象：{"results":[{"sessionId":"原样返回会话ID","type":"C端或无法判定"}]}。
 每个输入会话恰好返回一项，不得遗漏、合并或重复；type只能是C端、无法判定两者之一，不输出理由或Markdown。`;
 
-export async function classifyCustomers(sessions) {
-  if (!sessions.length) return new Map();
-  const ids = new Set(sessions.map((session) => session.sessionId));
-  if (ids.size !== sessions.length || sessions.some((session) =>
-    typeof session.sessionId !== 'string' || !session.sessionId.trim() || typeof session.conversation !== 'string'
-  )) throw new Error('AI 判断输入缺少有效会话 ID 或存在重复会话 ID/无效内容');
-  const base = process.env.QIYU_AI_BASE_URL;
-  const key = process.env.QIYU_AI_API_KEY;
-  const model = process.env.QIYU_AI_MODEL;
-  if (![base, key, model].every((value) => value?.trim())) {
-    throw new Error('AI 判断缺少 QIYU_AI_BASE_URL / QIYU_AI_API_KEY / QIYU_AI_MODEL');
-  }
+async function classifyCustomerBatch(sessions, { base, key, model }) {
   let status;
   try {
-    // 单次请求：不拆批、不截断；重试与「无法判定」降级由 classifyCustomersOrDegrade 负责。
+    // 单批不截断会话正文；外层按 AI_BATCH_SIZE 分批，重试/降级由 classifyCustomersOrDegrade 负责。
     const res = await fetch(`${base.trim().replace(/\/+$/, '')}/chat/completions`, {
       method: 'POST',
       redirect: 'error',
@@ -91,6 +83,7 @@ export async function classifyCustomers(sessions) {
     if (choice?.finish_reason && choice.finish_reason !== 'stop') throw new Error();
     const { results } = JSON.parse(choice?.message?.content);
     if (!Array.isArray(results) || results.length !== sessions.length) throw new Error();
+    const ids = new Set(sessions.map((session) => session.sessionId));
     const types = new Map();
     for (const result of results) {
       if (!ids.has(result?.sessionId) || types.has(result.sessionId) || !CUSTOMER_TYPES.includes(result.type)) throw new Error();
@@ -101,6 +94,28 @@ export async function classifyCustomers(sessions) {
     // 不输出模型响应、聊天内容或网络异常，避免泄露会话及密钥。
     throw new Error(`AI 批量判断失败${status ? `（HTTP ${status}）` : ''}：请检查服务、模型及结果完整性`);
   }
+}
+
+export async function classifyCustomers(sessions) {
+  if (!sessions.length) return new Map();
+  const ids = new Set(sessions.map((session) => session.sessionId));
+  if (ids.size !== sessions.length || sessions.some((session) =>
+    typeof session.sessionId !== 'string' || !session.sessionId.trim() || typeof session.conversation !== 'string'
+  )) throw new Error('AI 判断输入缺少有效会话 ID 或存在重复会话 ID/无效内容');
+  const base = process.env.QIYU_AI_BASE_URL;
+  const key = process.env.QIYU_AI_API_KEY;
+  const model = process.env.QIYU_AI_MODEL;
+  if (![base, key, model].every((value) => value?.trim())) {
+    throw new Error('AI 判断缺少 QIYU_AI_BASE_URL / QIYU_AI_API_KEY / QIYU_AI_MODEL');
+  }
+  const types = new Map();
+  for (let offset = 0; offset < sessions.length; offset += AI_BATCH_SIZE) {
+    const batch = sessions.slice(offset, offset + AI_BATCH_SIZE);
+    for (const [sessionId, type] of await classifyCustomerBatch(batch, { base, key, model })) {
+      types.set(sessionId, type);
+    }
+  }
+  return types;
 }
 
 /** QIYU_REGISTER_MAX_RETRY=额外重试次数，默认 2 → 共 3 次。 */

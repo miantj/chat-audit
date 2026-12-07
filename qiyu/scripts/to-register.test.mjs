@@ -266,11 +266,11 @@ function aiEnv() {
   process.env.QIYU_OS_COOKIE = cookie;
   process.env.QIYU_AI_BASE_URL = 'https://model.test/v1/';
   process.env.QIYU_AI_API_KEY = 'test-ai-key';
-  process.env.QIYU_AI_MODEL = 'gpt-6.1-terra';
+  process.env.QIYU_AI_MODEL = 'gpt-6.2-terra';
 }
 const aiResponse = (content) => Response.json({ choices: [{ message: { content } }] });
 
-test('全部会话仅调用一次模型，high 推理且按会话 ID 对应结果而非返回顺序', async (t) => {
+test('≤300 条会话一次请求，high 推理且按会话 ID 对应结果而非返回顺序', async (t) => {
   aiEnv();
   const sessions = [
     { sessionId: '100', conversation: '访客：我要买一件自己穿。\n客服：请问身高体重？' },
@@ -281,7 +281,7 @@ test('全部会话仅调用一次模型，high 推理且按会话 ID 对应结�
     assert.equal(options.headers.Authorization, 'Bearer test-ai-key');
     assert.equal(options.redirect, 'error');
     const body = JSON.parse(options.body);
-    assert.equal(body.model, 'gpt-6.1-terra');
+    assert.equal(body.model, 'gpt-6.2-terra');
     assert.equal(body.reasoning_effort, 'high');
     assert.equal(body.stream, false);
     assert.deepEqual(JSON.parse(body.messages[1].content), sessions);
@@ -296,6 +296,32 @@ test('全部会话仅调用一次模型，high 推理且按会话 ID 对应结�
   assert.equal(types.get('100'), 'C端');
   assert.equal(types.get('101'), '无法判定');
   assert.equal(request.mock.callCount(), 1);
+});
+
+test('超过 300 条按批请求，每批最多 300 且合并全部结果', async (t) => {
+  aiEnv();
+  const sessions = Array.from({ length: 301 }, (_, i) => ({
+    sessionId: String(i + 1),
+    conversation: i % 2 === 0 ? '访客：自己穿。' : '访客：直播间卖。'
+  }));
+  const request = t.mock.method(globalThis, 'fetch', async (_url, options) => {
+    const body = JSON.parse(options.body);
+    const batch = JSON.parse(body.messages[1].content);
+    assert.ok(batch.length <= 300);
+    assert.ok(batch.length > 0);
+    return aiResponse(JSON.stringify({
+      results: batch.map((session) => ({
+        sessionId: session.sessionId,
+        type: session.conversation.includes('自己穿') ? 'C端' : '无法判定'
+      }))
+    }));
+  });
+  const types = await register.classifyCustomers(sessions);
+  assert.equal(request.mock.callCount(), 2);
+  assert.equal(types.size, 301);
+  assert.equal(types.get('1'), 'C端');
+  assert.equal(types.get('2'), '无法判定');
+  assert.equal(types.get('301'), 'C端');
 });
 
 test('没有会话时不请求，非空批次缺少配置时失败', async (t) => {
