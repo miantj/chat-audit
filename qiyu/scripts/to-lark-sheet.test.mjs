@@ -1,8 +1,11 @@
 import assert from 'node:assert/strict';
-import childProcess from 'node:child_process';
+import childProcess, { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { syncBuiltinESMExports } from 'node:module';
 import { afterEach, mock, test } from 'node:test';
+import { fileURLToPath } from 'node:url';
 import * as sheet from './to-lark-sheet.mjs';
 import { REGISTER_HEADERS, CUSTOMER_CHECK_HEADERS } from './to-register.mjs';
 const { numericId, runLark } = sheet;
@@ -218,5 +221,19 @@ test('飞书按十二列写入三种勾选结果，并为新增 J:L 列设置样
     assert.equal(dim[dim.indexOf('--range') + 1], '5:102');
   } finally {
     process.argv = originalArgv;
+  }
+});
+
+test('经软链绝对路径启动 to-lark-sheet 仍会执行 CLI', () => {
+  const real = fileURLToPath(new URL('./to-lark-sheet.mjs', import.meta.url));
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'qiyu-lark-'));
+  const link = path.join(dir, 'to-lark-sheet.mjs');
+  fs.symlinkSync(real, link);
+  try {
+    const result = spawnSync(process.execPath, [link], { encoding: 'utf8' });
+    assert.notEqual(result.status, 0);
+    assert.match(`${result.stderr}\n${result.stdout}`, /缺少 --in/);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
   }
 });

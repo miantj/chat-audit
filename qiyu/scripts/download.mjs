@@ -21,6 +21,16 @@ import {
   QIYU_HISTORY_URL
 } from './lib/chrome.mjs';
 import { Cdp } from './lib/cdp.mjs';
+import {
+  pickDownloadTaskId,
+  isDownloadDone,
+  isDownloadFailed
+} from './lib/download-task.mjs';
+
+/** 轮询间隔；七鱼偶发 status=0 排队数分钟才开跑 */
+const POLL_INTERVAL_MS = 3000;
+/** 约 4 分钟；超时后外层会重新 create */
+const POLL_MAX = 80;
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const OUT = path.join(ROOT, 'exports');
@@ -269,6 +279,17 @@ async function settleHistoryPage(cdp) {
   return 'ok';
 }
 
+async function fetchTaskList(cdp, csrf) {
+  return cdp.evaluate(`(async () => {
+    const tk = ${JSON.stringify(csrf)};
+    const res = await fetch('/api/download/task/list?limit=20&offset=0&token=' + encodeURIComponent(tk), {
+      credentials: 'include',
+      headers: { Accept: 'application/json' }
+    });
+    return res.json();
+  })()`);
+}
+
 async function downloadTask(start, end) {
   let loggedIn = false;
   for (let attempt = 0; attempt < 5; attempt++) {
@@ -277,6 +298,7 @@ async function downloadTask(start, end) {
     let task = null;
     let relogin = false;
     let busy = false;
+    let timedOut = false;
     const cdp = new Cdp(target.webSocketDebuggerUrl);
     try {
       await cdp.connect();
@@ -289,6 +311,7 @@ async function downloadTask(start, end) {
       if (!relogin) {
         try {
           csrf = await getCsrfToken(cdp);
+          // 每次都重新 create，不复用历史任务/文件
           create = await cdp.evaluate(`(async () => {
     const tk = ${JSON.stringify(csrf)};
     const requestedAt = Date.now();
@@ -331,19 +354,12 @@ async function downloadTask(start, end) {
       if (!relogin && !busy) {
         const requestedAt = Number(create.requestedAt) || Date.now();
         let taskId = null;
-        for (let i = 0; i < 40; i++) {
-          await sleep(3000);
+        for (let i = 0; i < POLL_MAX; i++) {
+          await sleep(POLL_INTERVAL_MS);
           let list;
           try {
             if (!csrf) csrf = await getCsrfToken(cdp);
-            list = await cdp.evaluate(`(async () => {
-      const tk = ${JSON.stringify(csrf)};
-      const res = await fetch('/api/download/task/list?limit=10&offset=0&token=' + encodeURIComponent(tk), {
-        credentials: 'include',
-        headers: { Accept: 'application/json' }
-      });
-      return res.json();
-      })()`);
+            list = await fetchTaskList(cdp, csrf);
           } catch (error) {
             if (!loggedIn && isSessionExpired(error)) {
               relogin = true;
@@ -364,31 +380,28 @@ async function downloadTask(start, end) {
           }
           const items = Array.isArray(list.result) ? list.result : [];
           if (taskId == null) {
-            // create.result 恒为空；服务端 time 可能略早于客户端 Date.now()
-            const skewMs = 30_000;
-            const candidates = items
-              .filter((item) => Number(item.time) >= requestedAt - skewMs)
-              .sort((a, b) => Number(a.time) - Number(b.time));
-            if (candidates[0]) taskId = candidates[0].id;
-            else if (items.length) {
-              taskId = [...items].sort((a, b) => Number(b.time) - Number(a.time))[0].id;
-            }
+            // create.result 恒为空；只认时间窗内最新任务，绝不绑窗外旧僵尸
+            taskId = pickDownloadTaskId(items, requestedAt);
+            if (taskId == null) continue;
           }
           const latest = items.find((item) => String(item.id) === String(taskId));
           if (!latest) continue;
           process.stderr.write(
             `poll ${i}: id=${latest.id} status=${latest.status} progress=${latest.progress ?? '-'}\n`
           );
-          if (latest.status === 2 && latest.url) {
+          if (isDownloadDone(latest)) {
             task = latest;
             break;
           }
-          if (latest.status === 3) throw new Error(`导出失败 id=${latest.id}`);
+          if (isDownloadFailed(latest)) throw new Error(`导出失败 id=${latest.id}`);
         }
+        if (!task && !relogin && !busy) timedOut = true;
       }
     } finally {
       cdp.close();
     }
+
+    if (task) return task;
 
     if (relogin) {
       console.error('七鱼会话已过期，正在自动登录并重试导出…');
@@ -403,10 +416,13 @@ async function downloadTask(start, end) {
       await sleep(waitSec * 1000);
       continue;
     }
-    if (!task) throw new Error('超时：任务未完成');
-    return task;
+    if (timedOut) {
+      console.error(`超时：任务未完成，重新发起导出（${attempt + 1}/5）…`);
+      await sleep(3000);
+      continue;
+    }
   }
-  throw new Error('多次重试后仍无法发起导出（会话或 8003）');
+  throw new Error('多次重试后仍无法完成导出（会话、繁忙或任务卡住）');
 }
 
 function registerMaxAttempts() {

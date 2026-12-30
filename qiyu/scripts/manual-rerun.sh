@@ -2,14 +2,14 @@
 # 手动补跑售前登记（AI 降级/漏跑后常用）
 #
 # 用法:
-#   ./scripts/manual-rerun.sh                 # 默认：昨天
-#   ./scripts/manual-rerun.sh 2026-11-02      # 指定日期
-#   ./scripts/manual-rerun.sh 2026-11-02 --force-download  # 强制重新导出七鱼
-#   ./scripts/manual-rerun.sh --dry-run           # 只打日志退出（测服务用）
+#   ./scripts/manual-rerun.sh                 # 默认：昨天，重新导出七鱼
+#   ./scripts/manual-rerun.sh 2026-11-02      # 指定日期，重新导出
+#   ./scripts/manual-rerun.sh 2026-11-02 --force-download  # 同默认（兼容旧参数）
+#   ./scripts/manual-rerun.sh 2026-11-02 --reuse-xlsx      # 仅复用本地按日 xlsx（不重导）
+#   ./scripts/manual-rerun.sh --dry-run
 #   ./scripts/manual-rerun.sh --help
 #
-# 行为: 优先复用 exports/历史会话按日-DATE.xlsx → to-register（AI 重试后可降级无法判定）→ 飞书；
-#       没有按日 xlsx 时走与 daily-update 相同的 download 全流程。
+# 默认每次重新 download；只有显式 --reuse-xlsx 才用 exports/历史会话按日-DATE.xlsx。
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -19,7 +19,7 @@ export PATH="/opt/homebrew/bin:/usr/local/bin:$HOME/.npm-global/bin:/usr/bin:/bi
 
 # 额外重试次数，默认 2 → 共 3 次（与 download.mjs / backfill 对齐）
 MAX_RETRY="${QIYU_REGISTER_MAX_RETRY:-2}"
-FORCE_DOWNLOAD=0
+FORCE_DOWNLOAD=1
 DRY_RUN=0
 DAY=""
 
@@ -31,6 +31,7 @@ for arg in "$@"; do
   case "$arg" in
     -h|--help) usage; exit 0 ;;
     --force-download) FORCE_DOWNLOAD=1 ;;
+    --reuse-xlsx) FORCE_DOWNLOAD=0 ;;
     --dry-run) DRY_RUN=1 ;;
     [0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]) DAY="$arg" ;;
     *)

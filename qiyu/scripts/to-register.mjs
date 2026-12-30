@@ -7,12 +7,13 @@
  * AI 仅输出 C端/无法判定，再与疑似标签合成三列勾选：
  *   没有疑似c端标签但是是c端 / 有疑似c端标签确认是c端 / 无法判断
  * AI 每批最多 300 条会话；超过则顺序分批请求后合并。
- * AI HTTP/完整性失败时按 QIYU_REGISTER_MAX_RETRY（默认额外 2 次，共 3 次）重试；
- * 用尽后降级：全部会话 type=无法判定，仍写 CSV（不阻断飞书）。
+ * AI 优先走 QIYU_AI_*（xAI）；失败后按同样次数重试，用尽再改走 QIYU_AI_FALLBACK_*（Sub2API）。
+ * 两边都失败才降级：全部会话 type=无法判定，仍写 CSV（不阻断飞书）。
  *
  *   node scripts/to-register.mjs
  *   node scripts/to-register.mjs --in exports/xxx.xlsx --out exports/售前登记.csv
  */
+import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -20,6 +21,51 @@ import { byHeader, latestXlsx, parseSheet } from './lib/xlsx.mjs';
 import { resolveCategory, thirdCategory } from './lib/category-rules.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const AI_PROXY_BYPASS = ['localhost', '127.0.0.1', 'yishouapp.com', '.yishouapp.com'];
+
+function fallbackProxyHost(env) {
+  try {
+    return new URL(String(env.QIYU_AI_FALLBACK_BASE_URL || '')).hostname;
+  } catch {
+    return '';
+  }
+}
+
+/** Node fetch 默认不走 HTTPS_PROXY；有代理时由 CLI 入口带 --use-env-proxy 重启一次。 */
+export function aiProxyLaunchEnv(env = process.env) {
+  const proxy = String(env.QIYU_AI_PROXY || env.HTTPS_PROXY || env.https_proxy || '').trim();
+  if (!proxy || env.QIYU_AI_PROXY_READY === '1') return null;
+  const noProxy = new Set(
+    String(env.NO_PROXY || env.no_proxy || '')
+      .split(',')
+      .map((item) => item.trim())
+      .filter(Boolean)
+  );
+  for (const host of AI_PROXY_BYPASS) noProxy.add(host);
+  const fallbackHost = fallbackProxyHost(env);
+  if (fallbackHost) noProxy.add(fallbackHost);
+  return {
+    ...env,
+    HTTPS_PROXY: proxy,
+    HTTP_PROXY: env.HTTP_PROXY || env.http_proxy || proxy,
+    NO_PROXY: [...noProxy].join(','),
+    NODE_USE_ENV_PROXY: '1',
+    QIYU_AI_PROXY_READY: '1'
+  };
+}
+
+function relaunchWithAiProxy() {
+  const envPath = path.join(ROOT, '.env');
+  if (fs.existsSync(envPath)) process.loadEnvFile(envPath);
+  const nextEnv = aiProxyLaunchEnv();
+  if (!nextEnv) return;
+  const result = spawnSync(
+    process.execPath,
+    ['--use-env-proxy', fileURLToPath(import.meta.url), ...process.argv.slice(2)],
+    { stdio: 'inherit', env: nextEnv }
+  );
+  process.exit(result.status ?? 1);
+}
 
 export const CUSTOMER_CHECK_HEADERS = [
   '没有疑似c端标签但是是c端',
@@ -96,22 +142,32 @@ async function classifyCustomerBatch(sessions, { base, key, model }) {
   }
 }
 
-export async function classifyCustomers(sessions) {
+function readAiProvider(kind = 'primary') {
+  const prefix = kind === 'fallback' ? 'QIYU_AI_FALLBACK_' : 'QIYU_AI_';
+  const provider = {
+    kind,
+    base: process.env[`${prefix}BASE_URL`],
+    key: process.env[`${prefix}API_KEY`],
+    model: process.env[`${prefix}MODEL`]
+  };
+  if (![provider.base, provider.key, provider.model].every((value) => value?.trim())) {
+    if (kind === 'fallback') return null;
+    throw new Error('AI 判断缺少 QIYU_AI_BASE_URL / QIYU_AI_API_KEY / QIYU_AI_MODEL');
+  }
+  return provider;
+}
+
+export async function classifyCustomers(sessions, provider) {
   if (!sessions.length) return new Map();
   const ids = new Set(sessions.map((session) => session.sessionId));
   if (ids.size !== sessions.length || sessions.some((session) =>
     typeof session.sessionId !== 'string' || !session.sessionId.trim() || typeof session.conversation !== 'string'
   )) throw new Error('AI 判断输入缺少有效会话 ID 或存在重复会话 ID/无效内容');
-  const base = process.env.QIYU_AI_BASE_URL;
-  const key = process.env.QIYU_AI_API_KEY;
-  const model = process.env.QIYU_AI_MODEL;
-  if (![base, key, model].every((value) => value?.trim())) {
-    throw new Error('AI 判断缺少 QIYU_AI_BASE_URL / QIYU_AI_API_KEY / QIYU_AI_MODEL');
-  }
+  provider ??= readAiProvider();
   const types = new Map();
   for (let offset = 0; offset < sessions.length; offset += AI_BATCH_SIZE) {
     const batch = sessions.slice(offset, offset + AI_BATCH_SIZE);
-    for (const [sessionId, type] of await classifyCustomerBatch(batch, { base, key, model })) {
+    for (const [sessionId, type] of await classifyCustomerBatch(batch, provider)) {
       types.set(sessionId, type);
     }
   }
@@ -134,24 +190,22 @@ function retryWaitMs(attempt) {
   return 15_000 * attempt;
 }
 
-/**
- * AI 判定：可重试；用尽后仅降级为无法判定（不乱标其它类别），其它流程照常。
- * 缺配置 / 输入非法仍直接抛错，不降级。
- */
-export async function classifyCustomersOrDegrade(sessions) {
-  if (!sessions.length) return { types: new Map(), degraded: false, attempts: 0 };
-  const attempts = registerMaxAttempts();
+function isFatalClassifyError(error) {
+  return /QIYU_AI_|缺少有效会话 ID/.test(error?.message || String(error));
+}
+
+async function classifyWithRetries(sessions, provider, attempts) {
   let lastError;
   for (let attempt = 1; attempt <= attempts; attempt++) {
     try {
-      const types = await classifyCustomers(sessions);
-      return { types, degraded: false, attempts: attempt };
+      const types = await classifyCustomers(sessions, provider);
+      return { types, attempts: attempt };
     } catch (error) {
       lastError = error;
       const message = error?.message || String(error);
       // 配置或输入问题重试无意义，也不应整批降级掩盖。
-      if (/QIYU_AI_|缺少有效会话 ID/.test(message)) throw error;
-      console.error(`AI classify attempt ${attempt}/${attempts} failed: ${message}`);
+      if (isFatalClassifyError(error)) throw error;
+      console.error(`AI classify ${provider.kind} attempt ${attempt}/${attempts} failed: ${message}`);
       if (attempt < attempts) {
         const waitMs = retryWaitMs(attempt);
         if (waitMs > 0) {
@@ -161,10 +215,41 @@ export async function classifyCustomersOrDegrade(sessions) {
       }
     }
   }
-  console.error(
-    `AI 判定降级 degraded=true：${attempts} 次失败后全部标为无法判定（${lastError?.message || 'unknown'}）`
-  );
-  return { types: degradedCustomerTypes(sessions), degraded: true, attempts };
+  throw lastError;
+}
+
+/**
+ * AI 判定：优先 xAI，可重试；用尽后改走 Sub2API。两边都失败才降级为无法判定。
+ * 缺配置 / 输入非法仍直接抛错，不降级。
+ */
+export async function classifyCustomersOrDegrade(sessions) {
+  if (!sessions.length) return { types: new Map(), degraded: false, attempts: 0, model: '', fallback: false };
+  const attempts = registerMaxAttempts();
+  const primary = readAiProvider();
+  try {
+    const result = await classifyWithRetries(sessions, primary, attempts);
+    return { ...result, degraded: false, model: primary.model.trim(), fallback: false };
+  } catch (primaryError) {
+    if (isFatalClassifyError(primaryError)) throw primaryError;
+    const fallback = readAiProvider('fallback');
+    if (!fallback) {
+      console.error(
+        `AI 判定降级 degraded=true：${attempts} 次失败后全部标为无法判定（${primaryError?.message || 'unknown'}）`
+      );
+      return { types: degradedCustomerTypes(sessions), degraded: true, attempts, model: primary.model.trim(), fallback: false };
+    }
+    console.error(`xAI 失败，改用 Sub2API（${fallback.model.trim()}）`);
+    try {
+      const result = await classifyWithRetries(sessions, fallback, attempts);
+      return { ...result, degraded: false, model: fallback.model.trim(), fallback: true };
+    } catch (fallbackError) {
+      if (isFatalClassifyError(fallbackError)) throw fallbackError;
+      console.error(
+        `AI 判定降级 degraded=true：xAI 与 Sub2API 均失败后全部标为无法判定（${fallbackError?.message || 'unknown'}）`
+      );
+      return { types: degradedCustomerTypes(sessions), degraded: true, attempts, model: fallback.model.trim(), fallback: true };
+    }
+  }
 }
 
 export function customerChecks(type, suspectC) {
@@ -392,7 +477,9 @@ export async function main() {
   const {
     types: customerTypes,
     degraded: aiDegraded,
-    attempts: aiAttempts
+    attempts: aiAttempts,
+    model: aiCustomerModel,
+    fallback: aiFallbackUsed
   } = await classifyCustomersOrDegrade(sessions);
   const suspectCByUserId = await getSuspectCByUserId(rawUserIds);
   const suspectCCounts = { 是: 0, 否: 0, 未知: 0 };
@@ -457,7 +544,8 @@ export async function main() {
         categoryFromQiyu: fromQiyu,
         suspectCSource: 'OS user_labels.looklike_c_user.label',
         suspectCCounts,
-        aiCustomerModel: process.env.QIYU_AI_MODEL,
+        aiCustomerModel,
+        aiFallbackUsed,
         aiCustomerCounts,
         aiDegraded,
         aiAttempts,
@@ -469,7 +557,17 @@ export async function main() {
   );
 }
 
-if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+function isMain() {
+  if (!process.argv[1]) return false;
+  try {
+    return fs.realpathSync(process.argv[1]) === fs.realpathSync(fileURLToPath(import.meta.url));
+  } catch {
+    return path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+  }
+}
+
+if (isMain()) {
+  relaunchWithAiProxy();
   main().catch((error) => {
     console.error(error.message);
     process.exitCode = 1;

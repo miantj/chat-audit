@@ -1,8 +1,11 @@
 import assert from 'node:assert/strict';
-import childProcess from 'node:child_process';
+import childProcess, { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { syncBuiltinESMExports } from 'node:module';
 import { afterEach, beforeEach, mock, test } from 'node:test';
+import { fileURLToPath } from 'node:url';
 import * as register from './to-register.mjs';
 
 const cookie = 'token=test-session';
@@ -21,7 +24,8 @@ const loginResponse = () => Response.json({ code: 200 }, {
 });
 const loginKeys = [
   'QIYU_OS_LOGIN_NAME', 'QIYU_OS_LOGIN_PASSWORD', 'QIYU_OS_LOGIN_PHONE', 'QIYU_OS_COOKIE',
-  'QIYU_AI_BASE_URL', 'QIYU_AI_API_KEY', 'QIYU_AI_MODEL'
+  'QIYU_AI_BASE_URL', 'QIYU_AI_API_KEY', 'QIYU_AI_MODEL',
+  'QIYU_AI_FALLBACK_BASE_URL', 'QIYU_AI_FALLBACK_API_KEY', 'QIYU_AI_FALLBACK_MODEL'
 ];
 const originalEnv = loginKeys.map((key) => process.env[key]);
 function loginEnv() {
@@ -113,17 +117,6 @@ test('疑似 C 端字段缺失或类型变化必须报错，不能写否', async
 test('返回总数大于当前列表时拒绝把分页截断当作查询完成', async (t) => {
   t.mock.method(globalThis, 'fetch', async () => response([user('1')], 2));
   await assert.rejects(() => register.getSuspectCByUserId(['1', '2'], cookie), /不完整/);
-});
-
-test('空列表也必须返回有效总数，不能把无效 total 当作查无用户', async (t) => {
-  for (const total of [0, '0']) {
-    t.mock.method(globalThis, 'fetch', async () => response([], total));
-    assert.equal((await register.getSuspectCByUserId(['1'], cookie)).get('1'), '');
-  }
-  for (const total of [undefined, null, '', ' ', false, [], [0], {}]) {
-    t.mock.method(globalThis, 'fetch', async () => Response.json({ code: 200, data: { list: [], total } }));
-    await assert.rejects(() => register.getSuspectCByUserId(['1'], cookie), /不完整/);
-  }
 });
 
 test('空列表也必须返回有效总数，不能把无效 total 当作查无用户', async (t) => {
@@ -531,4 +524,82 @@ test('classifyCustomersOrDegrade：首次成功不降级；非法 type 重试后
   assert.equal(second.types.get('1'), '无法判定');
   assert.equal(second.attempts, 2);
   assert.equal(bad.mock.callCount(), 2);
+});
+
+test('xAI 重试用尽后改走 Sub2API，成功则不降级', async (t) => {
+  aiEnv();
+  process.env.QIYU_AI_FALLBACK_BASE_URL = 'https://fallback.test/v1/';
+  process.env.QIYU_AI_FALLBACK_API_KEY = 'fallback-key';
+  process.env.QIYU_AI_FALLBACK_MODEL = 'gpt-6-luna';
+  process.env.QIYU_REGISTER_MAX_RETRY = '1'; // 共 2 次
+  process.env.QIYU_REGISTER_RETRY_WAIT_MS = '0';
+  const sessions = [{ sessionId: '1', conversation: '访客：自己穿' }];
+  const urls = [];
+  t.mock.method(console, 'error', () => {});
+  t.mock.method(globalThis, 'fetch', async (url, options) => {
+    urls.push(String(url));
+    if (String(url).includes('model.test')) return new Response('failed', { status: 503 });
+    assert.equal(url, 'https://fallback.test/v1/chat/completions');
+    assert.equal(options.headers.Authorization, 'Bearer fallback-key');
+    assert.equal(JSON.parse(options.body).model, 'gpt-6-luna');
+    return aiResponse(JSON.stringify({ results: [{ sessionId: '1', type: 'C端' }] }));
+  });
+  const result = await register.classifyCustomersOrDegrade(sessions);
+  assert.equal(result.degraded, false);
+  assert.equal(result.fallback, true);
+  assert.equal(result.model, 'gpt-6-luna');
+  assert.equal(result.types.get('1'), 'C端');
+  assert.deepEqual(urls, [
+    'https://model.test/v1/chat/completions',
+    'https://model.test/v1/chat/completions',
+    'https://fallback.test/v1/chat/completions'
+  ]);
+});
+
+test('有 QIYU_AI_PROXY 时生成带 xAI 代理、并绕过一手域名的启动环境', () => {
+  assert.equal(register.aiProxyLaunchEnv({}), null);
+  assert.equal(register.aiProxyLaunchEnv({ QIYU_AI_PROXY: 'http://127.0.0.1:7897', QIYU_AI_PROXY_READY: '1' }), null);
+  const env = register.aiProxyLaunchEnv({
+    QIYU_AI_PROXY: 'http://127.0.0.1:7897',
+    QIYU_AI_FALLBACK_BASE_URL: 'http://192.168.4.213:8080/v1',
+    NO_PROXY: 'localhost'
+  });
+  assert.equal(env.HTTPS_PROXY, 'http://127.0.0.1:7897');
+  assert.equal(env.NODE_USE_ENV_PROXY, '1');
+  assert.equal(env.QIYU_AI_PROXY_READY, '1');
+  assert.match(env.NO_PROXY, /yishouapp\.com/);
+  assert.match(env.NO_PROXY, /localhost/);
+  assert.match(env.NO_PROXY, /192\.168\.4\.213/);
+});
+
+test('非法会话输入即使配置了 fallback 也不降级', async (t) => {
+  aiEnv();
+  process.env.QIYU_AI_FALLBACK_BASE_URL = 'https://fallback.test/v1/';
+  process.env.QIYU_AI_FALLBACK_API_KEY = 'fallback-key';
+  process.env.QIYU_AI_FALLBACK_MODEL = 'gpt-6-luna';
+  const request = t.mock.method(globalThis, 'fetch', () => assert.fail('不应请求'));
+  await assert.rejects(
+    () => register.classifyCustomersOrDegrade([
+      { sessionId: '1', conversation: '自己穿' },
+      { sessionId: '1', conversation: '直播卖' }
+    ]),
+    /会话 ID/
+  );
+  assert.equal(request.mock.callCount(), 0);
+});
+
+test('经软链绝对路径启动 to-register 仍会执行 CLI', () => {
+  const real = fileURLToPath(new URL('./to-register.mjs', import.meta.url));
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'qiyu-register-'));
+  const link = path.join(dir, 'to-register.mjs');
+  fs.symlinkSync(real, link);
+  try {
+    const result = spawnSync(process.execPath, [link, '--in', path.join(dir, 'missing.xlsx')], {
+      encoding: 'utf8'
+    });
+    assert.notEqual(result.status, 0);
+    assert.match(`${result.stderr}\n${result.stdout}`, /missing\.xlsx|ENOENT|不存在|xlsx/i);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });

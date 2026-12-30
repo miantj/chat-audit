@@ -4,12 +4,19 @@ import {
   buildRerunBody,
   cooldownRemainingSec,
   formatShanghai,
+  rerunLaunchArgs,
   statusText
 } from './rerun-server.mjs';
 
 test('formatShanghai 转东八区可读时间', () => {
   assert.equal(formatShanghai(null), null);
   assert.equal(formatShanghai('2026-12-07T12:18:19.608Z'), '2026-12-07 20:18:19');
+});
+
+test('force=0 时传 --reuse-xlsx，默认强制重导不传复用参数', () => {
+  assert.deepEqual(rerunLaunchArgs('2026-11-02', true), ['2026-11-02', '--force-download']);
+  assert.deepEqual(rerunLaunchArgs('2026-11-02', false), ['2026-11-02', '--reuse-xlsx']);
+  assert.deepEqual(rerunLaunchArgs('2026-11-02', false, true), ['2026-11-02', '--reuse-xlsx', '--dry-run']);
 });
 
 test('statusText / cooldownRemainingSec', () => {

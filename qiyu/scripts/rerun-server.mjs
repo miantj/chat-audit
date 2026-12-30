@@ -2,9 +2,9 @@
 /**
  * 局域网补跑 HTTP 服务（默认监听 0.0.0.0，内网可用）
  *
- *   GET /qiyu/rerun                          触发补跑（不传 day → 当天 Asia/Shanghai）
- *   GET /qiyu/rerun?day=YYYY-MM-DD          触发补跑指定日
- *   GET /qiyu/rerun?day=YYYY-MM-DD&force=1  强制重导七鱼
+ *   GET /qiyu/rerun                          触发补跑（不传 day → 当天 Asia/Shanghai；默认强制重导七鱼）
+ *   GET /qiyu/rerun?day=YYYY-MM-DD          触发补跑指定日（默认强制重导）
+ *   GET /qiyu/rerun?day=YYYY-MM-DD&force=0  复用按日 xlsx，不重导
  *     · 忙/限频：HTTP 409/429，body 含当前 job 状态（无独立 /status）
  *   GET /health                            探活
  *
@@ -189,6 +189,14 @@ function parseLogSummary(logPath) {
   return { url, rows, error };
 }
 
+export function rerunLaunchArgs(day, forceDownload, dryRun = false) {
+  const args = [day];
+  if (forceDownload) args.push('--force-download');
+  else args.push('--reuse-xlsx');
+  if (dryRun) args.push('--dry-run');
+  return args;
+}
+
 function startJob({ day, forceDownload, dryRun = false }) {
   if (child || state.status === 'running') {
     // 有任务在跑时不另起任务；message 写清「你要的日」vs「正在跑的日」
@@ -228,9 +236,7 @@ function startJob({ day, forceDownload, dryRun = false }) {
     .replace(/[-: ]/g, '')
     .slice(0, 14);
   const logPath = path.join(LOG_DIR, `manual-rerun-http-${day}-${stamp}.log`);
-  const args = [day];
-  if (forceDownload) args.push('--force-download');
-  if (dryRun) args.push('--dry-run');
+  const args = rerunLaunchArgs(day, forceDownload, dryRun);
 
   const startedAt = nowIso();
   state = {
@@ -295,7 +301,7 @@ function startJob({ day, forceDownload, dryRun = false }) {
       accepted: true,
       reason: 'started',
       requestedDay: day,
-      message: `已启动补跑 ${day}（后台进行中${forceDownload ? '，强制重导七鱼' : ''}）。`
+      message: `已启动补跑 ${day}（后台进行中）。`
     })
   };
 }
@@ -327,10 +333,12 @@ function handle(req, res) {
       });
       return;
     }
-    const force =
-      searchParams.get('force') === '1' ||
-      searchParams.get('force-download') === '1' ||
-      searchParams.get('forceDownload') === '1';
+    // 默认强制重导；传 force=0 / force-download=0 才复用按日 xlsx
+    const forceOff =
+      searchParams.get('force') === '0' ||
+      searchParams.get('force-download') === '0' ||
+      searchParams.get('forceDownload') === '0';
+    const force = !forceOff;
     const dry = searchParams.get('dry') === '1' || searchParams.get('dry-run') === '1';
     const result = startJob({ day, forceDownload: force, dryRun: dry });
     sendJson(res, result.httpStatus, result.body);
@@ -351,7 +359,16 @@ const server = http.createServer((req, res) => {
   }
 });
 
-if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+function isMain() {
+  if (!process.argv[1]) return false;
+  try {
+    return fs.realpathSync(process.argv[1]) === fs.realpathSync(fileURLToPath(import.meta.url));
+  } catch {
+    return path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+  }
+}
+
+if (isMain()) {
   server.listen(PORT, HOST, () => {
     console.error(
       `qiyu rerun server listening http://${HOST}:${PORT}  (cooldown=${COOLDOWN_MS}ms)`
