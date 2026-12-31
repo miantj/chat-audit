@@ -7,8 +7,8 @@
  * AI 仅输出 C端/无法判定，再与疑似标签合成三列勾选：
  *   没有疑似c端标签但是是c端 / 有疑似c端标签确认是c端 / 无法判断
  * AI 每批最多 300 条会话；超过则顺序分批请求后合并。
- * AI 优先走 QIYU_AI_*（xAI）；失败后按同样次数重试，用尽再改走 QIYU_AI_FALLBACK_*（Sub2API）。
- * 两边都失败才降级：全部会话 type=无法判定，仍写 CSV（不阻断飞书）。
+ * AI 优先走 QIYU_AI_*（魔搭）；失败后按同样次数重试，用尽再改走 QIYU_AI_FALLBACK_*（xAI），
+ * 再失败改走 QIYU_AI_FALLBACK2_*（Sub2API）。全部失败才降级：全部会话 type=无法判定，仍写 CSV（不阻断飞书）。
  *
  *   node scripts/to-register.mjs
  *   node scripts/to-register.mjs --in exports/xxx.xlsx --out exports/售前登记.csv
@@ -21,14 +21,18 @@ import { byHeader, latestXlsx, parseSheet } from './lib/xlsx.mjs';
 import { resolveCategory, thirdCategory } from './lib/category-rules.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const AI_PROXY_BYPASS = ['localhost', '127.0.0.1', 'yishouapp.com', '.yishouapp.com'];
+const AI_PROXY_BYPASS = ['localhost', '127.0.0.1', 'yishouapp.com', '.yishouapp.com', 'modelscope.cn', '.modelscope.cn'];
 
-function fallbackProxyHost(env) {
+function providerHostname(url) {
   try {
-    return new URL(String(env.QIYU_AI_FALLBACK_BASE_URL || '')).hostname;
+    return new URL(String(url || '')).hostname;
   } catch {
     return '';
   }
+}
+
+function shouldBypassAiProxy(hostname) {
+  return Boolean(hostname) && hostname !== 'api.x.ai' && !hostname.endsWith('.x.ai');
 }
 
 /** Node fetch 默认不走 HTTPS_PROXY；有代理时由 CLI 入口带 --use-env-proxy 重启一次。 */
@@ -42,8 +46,10 @@ export function aiProxyLaunchEnv(env = process.env) {
       .filter(Boolean)
   );
   for (const host of AI_PROXY_BYPASS) noProxy.add(host);
-  const fallbackHost = fallbackProxyHost(env);
-  if (fallbackHost) noProxy.add(fallbackHost);
+  for (const key of ['QIYU_AI_BASE_URL', 'QIYU_AI_FALLBACK_BASE_URL', 'QIYU_AI_FALLBACK2_BASE_URL']) {
+    const host = providerHostname(env[key]);
+    if (shouldBypassAiProxy(host)) noProxy.add(host);
+  }
   return {
     ...env,
     HTTPS_PROXY: proxy,
@@ -143,7 +149,7 @@ async function classifyCustomerBatch(sessions, { base, key, model }) {
 }
 
 function readAiProvider(kind = 'primary') {
-  const prefix = kind === 'fallback' ? 'QIYU_AI_FALLBACK_' : 'QIYU_AI_';
+  const prefix = kind === 'fallback2' ? 'QIYU_AI_FALLBACK2_' : kind === 'fallback' ? 'QIYU_AI_FALLBACK_' : 'QIYU_AI_';
   const provider = {
     kind,
     base: process.env[`${prefix}BASE_URL`],
@@ -151,10 +157,21 @@ function readAiProvider(kind = 'primary') {
     model: process.env[`${prefix}MODEL`]
   };
   if (![provider.base, provider.key, provider.model].every((value) => value?.trim())) {
-    if (kind === 'fallback') return null;
+    if (kind !== 'primary') return null;
     throw new Error('AI 判断缺少 QIYU_AI_BASE_URL / QIYU_AI_API_KEY / QIYU_AI_MODEL');
   }
   return provider;
+}
+
+function readAiChain() {
+  return [readAiProvider(), readAiProvider('fallback'), readAiProvider('fallback2')].filter(Boolean);
+}
+
+function aiProviderLabel(provider) {
+  const host = providerHostname(provider.base);
+  if (host.includes('modelscope.cn') || host.includes('modelscope.ai')) return '魔搭';
+  if (host === 'api.x.ai' || host.endsWith('.x.ai')) return 'xAI';
+  return 'Sub2API';
 }
 
 export async function classifyCustomers(sessions, provider) {
@@ -219,37 +236,37 @@ async function classifyWithRetries(sessions, provider, attempts) {
 }
 
 /**
- * AI 判定：优先 xAI，可重试；用尽后改走 Sub2API。两边都失败才降级为无法判定。
+ * AI 判定：优先魔搭，可重试；用尽后改走 xAI，再改走 Sub2API。全部失败才降级为无法判定。
  * 缺配置 / 输入非法仍直接抛错，不降级。
  */
 export async function classifyCustomersOrDegrade(sessions) {
   if (!sessions.length) return { types: new Map(), degraded: false, attempts: 0, model: '', fallback: false };
   const attempts = registerMaxAttempts();
-  const primary = readAiProvider();
-  try {
-    const result = await classifyWithRetries(sessions, primary, attempts);
-    return { ...result, degraded: false, model: primary.model.trim(), fallback: false };
-  } catch (primaryError) {
-    if (isFatalClassifyError(primaryError)) throw primaryError;
-    const fallback = readAiProvider('fallback');
-    if (!fallback) {
-      console.error(
-        `AI 判定降级 degraded=true：${attempts} 次失败后全部标为无法判定（${primaryError?.message || 'unknown'}）`
-      );
-      return { types: degradedCustomerTypes(sessions), degraded: true, attempts, model: primary.model.trim(), fallback: false };
+  const chain = readAiChain();
+  let lastError;
+  for (const [index, provider] of chain.entries()) {
+    if (index > 0) {
+      console.error(`${aiProviderLabel(chain[index - 1])} 失败，改用 ${aiProviderLabel(provider)}（${provider.model.trim()}）`);
     }
-    console.error(`xAI 失败，改用 Sub2API（${fallback.model.trim()}）`);
     try {
-      const result = await classifyWithRetries(sessions, fallback, attempts);
-      return { ...result, degraded: false, model: fallback.model.trim(), fallback: true };
-    } catch (fallbackError) {
-      if (isFatalClassifyError(fallbackError)) throw fallbackError;
-      console.error(
-        `AI 判定降级 degraded=true：xAI 与 Sub2API 均失败后全部标为无法判定（${fallbackError?.message || 'unknown'}）`
-      );
-      return { types: degradedCustomerTypes(sessions), degraded: true, attempts, model: fallback.model.trim(), fallback: true };
+      const result = await classifyWithRetries(sessions, provider, attempts);
+      return { ...result, degraded: false, model: provider.model.trim(), fallback: index > 0 };
+    } catch (error) {
+      if (isFatalClassifyError(error)) throw error;
+      lastError = error;
     }
   }
+  const last = chain[chain.length - 1];
+  console.error(
+    `AI 判定降级 degraded=true：${chain.map(aiProviderLabel).join('、')} 均失败后全部标为无法判定（${lastError?.message || 'unknown'}）`
+  );
+  return {
+    types: degradedCustomerTypes(sessions),
+    degraded: true,
+    attempts,
+    model: last.model.trim(),
+    fallback: chain.length > 1
+  };
 }
 
 export function customerChecks(type, suspectC) {

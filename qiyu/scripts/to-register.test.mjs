@@ -25,7 +25,8 @@ const loginResponse = () => Response.json({ code: 200 }, {
 const loginKeys = [
   'QIYU_OS_LOGIN_NAME', 'QIYU_OS_LOGIN_PASSWORD', 'QIYU_OS_LOGIN_PHONE', 'QIYU_OS_COOKIE',
   'QIYU_AI_BASE_URL', 'QIYU_AI_API_KEY', 'QIYU_AI_MODEL',
-  'QIYU_AI_FALLBACK_BASE_URL', 'QIYU_AI_FALLBACK_API_KEY', 'QIYU_AI_FALLBACK_MODEL'
+  'QIYU_AI_FALLBACK_BASE_URL', 'QIYU_AI_FALLBACK_API_KEY', 'QIYU_AI_FALLBACK_MODEL',
+  'QIYU_AI_FALLBACK2_BASE_URL', 'QIYU_AI_FALLBACK2_API_KEY', 'QIYU_AI_FALLBACK2_MODEL'
 ];
 const originalEnv = loginKeys.map((key) => process.env[key]);
 function loginEnv() {
@@ -526,7 +527,7 @@ test('classifyCustomersOrDegrade：首次成功不降级；非法 type 重试后
   assert.equal(bad.mock.callCount(), 2);
 });
 
-test('xAI 重试用尽后改走 Sub2API，成功则不降级', async (t) => {
+test('主模型重试用尽后改走下一档，成功则不降级', async (t) => {
   aiEnv();
   process.env.QIYU_AI_FALLBACK_BASE_URL = 'https://fallback.test/v1/';
   process.env.QIYU_AI_FALLBACK_API_KEY = 'fallback-key';
@@ -561,7 +562,9 @@ test('有 QIYU_AI_PROXY 时生成带 xAI 代理、并绕过一手域名的启动
   assert.equal(register.aiProxyLaunchEnv({ QIYU_AI_PROXY: 'http://127.0.0.1:7897', QIYU_AI_PROXY_READY: '1' }), null);
   const env = register.aiProxyLaunchEnv({
     QIYU_AI_PROXY: 'http://127.0.0.1:7897',
-    QIYU_AI_FALLBACK_BASE_URL: 'http://192.168.4.213:8080/v1',
+    QIYU_AI_BASE_URL: 'https://api-inference.modelscope.cn/v1',
+    QIYU_AI_FALLBACK_BASE_URL: 'https://api.x.ai/v1',
+    QIYU_AI_FALLBACK2_BASE_URL: 'http://192.168.4.213:8080/v1',
     NO_PROXY: 'localhost'
   });
   assert.equal(env.HTTPS_PROXY, 'http://127.0.0.1:7897');
@@ -569,7 +572,41 @@ test('有 QIYU_AI_PROXY 时生成带 xAI 代理、并绕过一手域名的启动
   assert.equal(env.QIYU_AI_PROXY_READY, '1');
   assert.match(env.NO_PROXY, /yishouapp\.com/);
   assert.match(env.NO_PROXY, /localhost/);
+  assert.match(env.NO_PROXY, /modelscope\.cn/);
   assert.match(env.NO_PROXY, /192\.168\.4\.213/);
+  assert.doesNotMatch(env.NO_PROXY, /api\.x\.ai/);
+});
+
+test('魔搭和 xAI 都失败后改走 Sub2API，成功则不降级', async (t) => {
+  aiEnv();
+  process.env.QIYU_AI_FALLBACK_BASE_URL = 'https://xai.test/v1/';
+  process.env.QIYU_AI_FALLBACK_API_KEY = 'xai-key';
+  process.env.QIYU_AI_FALLBACK_MODEL = 'grok-4.7';
+  process.env.QIYU_AI_FALLBACK2_BASE_URL = 'https://fallback2.test/v1/';
+  process.env.QIYU_AI_FALLBACK2_API_KEY = 'fallback2-key';
+  process.env.QIYU_AI_FALLBACK2_MODEL = 'gpt-6-luna';
+  process.env.QIYU_REGISTER_MAX_RETRY = '0'; // 共 1 次
+  process.env.QIYU_REGISTER_RETRY_WAIT_MS = '0';
+  const sessions = [{ sessionId: '1', conversation: '访客：自己穿' }];
+  const urls = [];
+  t.mock.method(console, 'error', () => {});
+  t.mock.method(globalThis, 'fetch', async (url, options) => {
+    urls.push(String(url));
+    if (!String(url).includes('fallback2.test')) return new Response('failed', { status: 503 });
+    assert.equal(options.headers.Authorization, 'Bearer fallback2-key');
+    assert.equal(JSON.parse(options.body).model, 'gpt-6-luna');
+    return aiResponse(JSON.stringify({ results: [{ sessionId: '1', type: 'C端' }] }));
+  });
+  const result = await register.classifyCustomersOrDegrade(sessions);
+  assert.equal(result.degraded, false);
+  assert.equal(result.fallback, true);
+  assert.equal(result.model, 'gpt-6-luna');
+  assert.equal(result.types.get('1'), 'C端');
+  assert.deepEqual(urls, [
+    'https://model.test/v1/chat/completions',
+    'https://xai.test/v1/chat/completions',
+    'https://fallback2.test/v1/chat/completions'
+  ]);
 });
 
 test('非法会话输入即使配置了 fallback 也不降级', async (t) => {

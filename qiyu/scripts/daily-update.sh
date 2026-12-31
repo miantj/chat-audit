@@ -2,7 +2,7 @@
 # 拉取当日七鱼会话 → 售前登记 CSV → 飞书表格
 # launchd：每天 13:00 / 16:00 / 18:00 / 00:00（24 点）；也可手动：./scripts/daily-update.sh
 # 手动可指定：./scripts/daily-update.sh 2026-09-28
-# AI 失败：to-register 优先 xAI 并重试（默认共 3 次），用尽后改走 Sub2API；两边都失败才降级为「无法判定」仍写 CSV/飞书
+# AI 失败：to-register 优先魔搭并重试（默认共 3 次），用尽后改走 xAI，再失败改走 Sub2API；全部失败才降级为「无法判定」仍写 CSV/飞书
 # 失败后补跑优先：./scripts/manual-rerun.sh [YYYY-MM-DD]（可复用按日 xlsx）
 set -euo pipefail
 
